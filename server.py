@@ -201,6 +201,8 @@ class Handler(BaseHTTPRequestHandler):
                     job = json.loads((folder / "status.json").read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     return self.reply(404, {"message": "This job is no longer available."})
+                if job.pop("legacyFiles", False):
+                    folder = LEGACY_ARCHIVES / job_id
                 if job["phase"] in {"scanning", "downloading"}:
                     job.update(phase="failed", message=(
                         "This download was interrupted. Start a new archive to try again."
