@@ -26,6 +26,8 @@
   section { margin-top: 1rem; }
   section p { margin: 0; overflow-wrap: anywhere; }
   .download { margin-top: 1rem; }
+  #parts { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
+  #parts a { color: #adf7ce; padding: .2rem .4rem; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -45,6 +47,7 @@
   <section id="result" hidden aria-label="Archive progress">
     <p id="status" role="status" aria-live="polite"></p>
     <a id="download" class="download" hidden>Download ZIP</a>
+    <div id="parts" aria-label="Download in smaller ZIP files"></div>
   </section>
 </main>
 <script>
@@ -53,6 +56,7 @@
   const result = document.querySelector('#result');
   const status = document.querySelector('#status');
   const download = document.querySelector('#download');
+  const parts = document.querySelector('#parts');
   const companion = ['127.0.0.1', 'localhost'].includes(location.hostname)
     ? location.origin : 'http://127.0.0.1:8765';
   const jobKey = 'tiktok-archive-job';
@@ -75,6 +79,7 @@
       const saved = job.downloaded + ' of ' + (job.found ?? job.downloaded) + ' found saved';
       const lower = job.belowHd ? ' · ' + job.belowHd + ' below HD' : '';
       const unknown = job.unknownQuality ? ' · ' + job.unknownQuality + ' resolution unknown' : '';
+      const cloud = job.cloudOnly ? ' · ZIP excludes ' + job.cloudOnly + ' cloud-only videos' : '';
       const formats = job.formatErrors ? ' · ' + job.formatErrors + ' without a matching MP4' : '';
       const otherErrors = job.errors - (job.formatErrors ?? 0);
       const skipped = otherErrors ? ' · ' + otherErrors + ' other download errors' : '';
@@ -85,9 +90,15 @@
         return;
       }
       if (job.phase === 'ready') {
-        status.textContent = 'ZIP ready for @' + job.handle + ' · ' + saved + lower + unknown + formats + skipped + incomplete;
+        status.textContent = 'ZIP ready for @' + job.handle + ' · ' + saved + lower + unknown + formats + skipped + incomplete + cloud;
         download.href = companion + '/api/jobs/' + id + '/archive';
         download.hidden = false;
+        for (let index = 1; job.parts > 1 && index <= job.parts; index++) {
+          const link = document.createElement('a');
+          link.href = download.href + '?part=' + index;
+          link.textContent = 'ZIP part ' + index;
+          parts.append(link);
+        }
         return;
       }
       const phases = { scanning: 'Finding videos', downloading: 'Downloading', packing: 'Building ZIP' };
@@ -100,6 +111,7 @@
     button.disabled = true;
     result.hidden = false;
     download.hidden = true;
+    parts.replaceChildren();
     status.textContent = 'Connecting to the download companion…';
     try {
       const id = await getJobId();
@@ -127,7 +139,7 @@
     });
   });
 
-  const existing = sessionStorage.getItem(jobKey);
+  const existing = new URLSearchParams(location.search).get('job') || sessionStorage.getItem(jobKey);
   if (existing && /^[a-f0-9]{32}$/.test(existing)) run(() => existing);
 </script>
 </body>
