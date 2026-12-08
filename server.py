@@ -9,10 +9,13 @@ import threading
 import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent
-ARCHIVES = ROOT / "archives"
+LEGACY_ARCHIVES = ROOT / "archives"
+ARCHIVES = Path(os.environ["TIKTOK_ARCHIVES_DIR"]).expanduser() if "TIKTOK_ARCHIVES_DIR" in os.environ else LEGACY_ARCHIVES
+PART_BYTES = 2 * 1024 ** 3
+MACOS_DATALESS = 0x40000000
 PORT = int(os.environ.get("PORT", "8765"))
 ORIGINS = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
 ORIGINS.update(value.strip().rstrip("/") for value in
@@ -38,10 +41,30 @@ def job_format(hd_only):
     return mp4 + "[width>=720][height>=720]" if hd_only else mp4
 
 
+def downloaded_videos(folder):
+    return sorted(path for path in (folder / "videos").glob("*.mp4") if path.stem.isdigit())
+
+
+def local_video(path):
+    return not (getattr(path.stat(), "st_flags", 0) & MACOS_DATALESS)
+
+
+def video_parts(videos):
+    parts = []
+    size = 0
+    for path in videos:
+        file_size = path.stat().st_size
+        if not parts or size + file_size > PART_BYTES:
+            parts.append([])
+            size = 0
+        parts[-1].append(path)
+        size += file_size
+    return parts
+
+
 def run_job(job_id, url, hd_only):
     folder = ARCHIVES / job_id
     scratch = folder / "videos"
-    archive = folder / "videos.zip"
     found = set()
     saved = set()
     below_hd = set()
@@ -100,26 +123,17 @@ def run_job(job_id, url, hd_only):
                 if process.wait() != 0 and not errors:
                     errors += 1
 
-        videos = sorted(p for p in scratch.glob("*.mp4") if p.stem.isdigit())
+        videos = downloaded_videos(folder)
         if not videos:
             update(phase="failed", errors=errors, message=(
                 "No matching videos were found. The account may be unavailable, "
                 "TikTok may be blocking access, or the videos may not meet the selected quality."
             ))
             return
-        update(phase="packing", downloaded=len(videos), errors=errors)
-        pending_archive = archive.with_suffix(".tmp")
-        with zipfile.ZipFile(pending_archive, "w", compression=zipfile.ZIP_STORED) as output:
-            for video in videos:
-                output.write(video, video.name)
-        pending_archive.replace(archive)
-        update(phase="ready")
-    except (OSError, ValueError, zipfile.LargeZipFile) as error:
+        update(phase="ready", downloaded=len(videos), errors=errors, parts=len(video_parts(videos)))
+    except (OSError, ValueError) as error:
         with LOCK:
-            JOBS[job_id].update(phase="failed", message=f"Could not create the archive. {error}")
-    else:
-        if archive.is_file():
-            shutil.rmtree(scratch, ignore_errors=True)
+            JOBS[job_id].update(phase="failed", message=f"Could not prepare the archive. {error}")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -173,31 +187,88 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(202, {"id": job_id})
 
     def do_GET(self):
-        route = urlsplit(self.path).path
+        request = urlsplit(self.path)
+        route = request.path
         if match := JOB_PATH.fullmatch(route):
             job_id, download = match.groups()
+            folder = ARCHIVES / job_id
+            if not folder.is_dir():
+                folder = LEGACY_ARCHIVES / job_id
             with LOCK:
                 job = JOBS.get(job_id, {}).copy()
             if not job:
                 try:
-                    job = json.loads((ARCHIVES / job_id / "status.json").read_text(encoding="utf-8"))
+                    job = json.loads((folder / "status.json").read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     return self.reply(404, {"message": "This job is no longer available."})
-                if job["phase"] in {"scanning", "downloading", "packing"}:
+                if job["phase"] in {"scanning", "downloading"}:
                     job.update(phase="failed", message=(
                         "This download was interrupted. Start a new archive to try again."
                     ))
+            videos = None
+            if job["phase"] == "packing":
+                # Older versions stored this state after all videos had finished downloading.
+                videos = downloaded_videos(folder)
+                if len(videos) == job["downloaded"] and videos:
+                    job.update(phase="ready", parts=len(video_parts(videos)),
+                               cloudOnly=sum(not local_video(path) for path in videos))
             if not download:
                 return self.reply(200, job)
             if job["phase"] != "ready":
-                return self.reply(409, {"message": "The archive is still being prepared."})
-            return self.send_file(ARCHIVES / job_id / "videos.zip", "application/zip",
-                                  f'{job["handle"]}-tiktok.zip')
+                return self.reply(409, {"message": "The archive is unavailable."})
+            archive = folder / "videos.zip"
+            filename = f'{job["handle"]}-tiktok'
+            if archive.is_file():
+                return self.send_file(archive, "application/zip", f"{filename}.zip")
+            if videos is None:
+                videos = downloaded_videos(folder)
+            if not videos:
+                return self.reply(404, {"message": "The saved videos are unavailable."})
+            if parts := parse_qs(request.query).get("part"):
+                try:
+                    part = int(parts[0])
+                    if part < 1:
+                        raise ValueError
+                    videos = video_parts(videos)[part - 1]
+                except (ValueError, IndexError):
+                    return self.reply(404, {"message": "This archive part is unavailable."})
+                filename += f"-part-{part}"
+            if "cloudOnly" in job:
+                videos = [path for path in videos if local_video(path)]
+                if not videos:
+                    return self.reply(409, {"message": "These videos are currently cloud-only."})
+            return self.send_zip(videos, f"{filename}.zip")
         if route == "/api/health":
             return self.reply(200, {"extractor": bool(shutil.which("yt-dlp"))})
         if route == "/":
             return self.send_file(ROOT / "docs" / "index.html", "text/html; charset=utf-8")
         self.reply(404, {"message": "Route unavailable."})
+
+    do_HEAD = do_GET
+
+    def send_zip(self, videos, filename):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        try:
+            with zipfile.ZipFile(self.wfile, "w", compression=zipfile.ZIP_STORED) as output:
+                try:
+                    for video in videos:
+                        info = zipfile.ZipInfo.from_file(video, video.name)
+                        with video.open("rb") as source, output.open(info, "w", force_zip64=True) as entry:
+                            shutil.copyfileobj(source, entry)
+                except OSError:
+                    # Leave a truncated ZIP invalid so a failed download cannot appear complete.
+                    output.fp = None
+                    raise
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except OSError as error:
+            self.log_error("Archive read failed: %s", error)
 
     def send_file(self, path, content_type, filename=None):
         try:
@@ -212,6 +283,8 @@ class Handler(BaseHTTPRequestHandler):
             if filename:
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.end_headers()
+            if self.command == "HEAD":
+                return
             try:
                 shutil.copyfileobj(source, self.wfile)
             except (BrokenPipeError, ConnectionResetError):
